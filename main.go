@@ -1,10 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
-	"io"
-	"log"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,9 +14,10 @@ import (
 	"boot.dev/linko/internal/store"
 )
 
+type closeFunc func() error
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-
 	httpPort := flag.Int("port", 8899, "port to listen on")
 	dataDir := flag.String("data", "./data", "directory to store data")
 	flag.Parse()
@@ -26,24 +28,26 @@ func main() {
 }
 
 func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir string) int {
-	standardLogger := log.New(os.Stderr, "DEBUG: ", log.LstdFlags)
-
-	file, err := os.OpenFile("linko.access.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o666)
+	logger, cleanup, err := initializeLogger(os.Getenv("LINKO_LOG_FILE"))
 	if err != nil {
-		standardLogger.Printf("failed to access log file: %v", err)
-	}
-
-	defer file.Close()
-
-	accessLogger := log.New(io.Writer(file), "INFO: ", log.LstdFlags)
-
-	st, err := store.New(dataDir, standardLogger)
-	if err != nil {
-		standardLogger.Printf("failed to create store: %v", err)
+		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
 		return 1
 	}
 
-	s := newServer(*st, httpPort, cancel, accessLogger)
+	defer func() {
+		err := cleanup()
+		if err != nil {
+			logger.Error(fmt.Sprintf("failed to cleanup buffer: %v", err))
+		}
+	}()
+
+	st, err := store.New(dataDir, logger)
+	if err != nil {
+		logger.Error(fmt.Sprintf("Failed to create store: %s", err))
+		return 1
+	}
+
+	s := newServer(*st, httpPort, cancel, logger)
 	var serverErr error
 	go func() {
 		serverErr = s.start()
@@ -54,12 +58,54 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 	defer cancel()
 
 	if err := s.shutdown(shutdownCtx); err != nil {
-		standardLogger.Printf("failed to shutdown server: %v", err)
+		logger.Debug(fmt.Sprintf("failed to shutdown server: %v", err))
 		return 1
 	}
 	if serverErr != nil {
-		standardLogger.Printf("server error: %v", serverErr)
+		logger.Debug(fmt.Sprintf("server error: %v", serverErr))
 		return 1
 	}
 	return 0
+}
+
+func initializeLogger(logFile string) (*slog.Logger, closeFunc, error) {
+	debugHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	})
+
+	if logFile == "" {
+		logger := slog.New(slog.NewMultiHandler(
+			debugHandler,
+		))
+
+		cleanup := func() error {
+			return nil
+		}
+		return logger, cleanup, nil
+	}
+
+	file, err := os.OpenFile(logFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open log file: %w", err)
+	}
+
+	buffer := bufio.NewWriterSize(file, 8192)
+
+	infoHandler := slog.NewJSONHandler(buffer, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	})
+
+	cleanup := func() error {
+		if err := buffer.Flush(); err != nil {
+			file.Close()
+			return err
+		}
+		return file.Close()
+	}
+
+	logger := slog.New(slog.NewMultiHandler(
+		debugHandler,
+		infoHandler,
+	))
+	return logger, cleanup, nil
 }
