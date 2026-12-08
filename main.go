@@ -70,7 +70,8 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 
 func initializeLogger(logFile string) (*slog.Logger, closeFunc, error) {
 	debugHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
+		Level:       slog.LevelDebug,
+		ReplaceAttr: replaceAttr,
 	})
 
 	if logFile == "" {
@@ -92,7 +93,8 @@ func initializeLogger(logFile string) (*slog.Logger, closeFunc, error) {
 	buffer := bufio.NewWriterSize(file, 8192)
 
 	infoHandler := slog.NewJSONHandler(buffer, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
+		Level:       slog.LevelInfo,
+		ReplaceAttr: replaceAttr,
 	})
 
 	cleanup := func() error {
@@ -108,4 +110,15 @@ func initializeLogger(logFile string) (*slog.Logger, closeFunc, error) {
 		infoHandler,
 	))
 	return logger, cleanup, nil
+}
+
+func replaceAttr(groups []string, a slog.Attr) slog.Attr {
+	if a.Key == "error" {
+		err, ok := a.Value.Any().(error)
+		if !ok {
+			return a
+		}
+		return slog.String("error", fmt.Sprintf("%+v", err))
+	}
+	return a
 }
