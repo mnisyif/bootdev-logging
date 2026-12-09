@@ -25,6 +25,11 @@ type stackTracer interface {
 	StackTrace() pkgerr.StackTrace
 }
 
+type multiError interface {
+	error
+	Unwrap() []error
+}
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	httpPort := flag.Int("port", 8899, "port to listen on")
@@ -127,16 +132,33 @@ func replaceAttr(groups []string, a slog.Attr) slog.Attr {
 		if !ok {
 			return a
 		}
-		attrs := []slog.Attr{
-			slog.String("message", err.Error()),
-		}
-		attrs = append(attrs, linkoerr.Attrs(err)...)
-		if stackErr, ok := errors.AsType[stackTracer](err); ok {
-			attrs = append(attrs, slog.String("stack_trace", fmt.Sprintf("%+v", stackErr.StackTrace())))
+		if multiErr, ok := errors.AsType[multiError](err); ok {
+			var errAttrs []slog.Attr
+			for i, err := range multiErr.Unwrap() {
+				errAttrs = append(errAttrs, slog.GroupAttrs(
+					fmt.Sprintf("error_%d", i+1),
+					errorAttrs(err)...),
+				)
+			}
+			return slog.GroupAttrs(
+				"errors", errAttrs...,
+			)
 		}
 		return slog.GroupAttrs(
-			"error", attrs...,
+			"error", errorAttrs(err)...,
 		)
 	}
 	return a
+}
+
+func errorAttrs(err error) []slog.Attr {
+	attrs := []slog.Attr{
+		slog.String("message", err.Error()),
+	}
+
+	attrs = append(attrs, linkoerr.Attrs(err)...)
+	if stackErr, ok := errors.AsType[stackTracer](err); ok {
+		attrs = append(attrs, slog.String("stack_trace", fmt.Sprintf("%+v", stackErr.StackTrace())))
+	}
+	return attrs
 }
